@@ -1,0 +1,352 @@
+import jax
+import numpy as np
+import jax.numpy as jnp
+from consav.markov import rouwenhorst, log_rouwenhorst
+import matplotlib.pyplot as plt
+import optax
+from types import SimpleNamespace
+import pickle
+from scipy.stats import norm
+import matplotlib.ticker as ticker
+
+from aux import compute_Z, gen_initial_guess, discretize_assets
+from srl_repo_funcs import apply_A_T
+from sim import build_AUB, sim_Tperiods, draw_Bs
+
+
+#######
+# SSS #
+#######
+
+def compute_SSS(model, iter=1000, print_=True):
+
+    device = model.device
+    dtype = model.dtype
+
+    par = model.par
+    train = model.train
+    policy = model.policy
+
+    J = par['J']
+    key = train['key']
+    B_DSS = par['B_DSS']
+    sigma_eps_B_tilde = par['sigma_eps_B_tilde']
+
+    Bs0 = (
+        jnp.full((1,), B_DSS, dtype=dtype),
+        jnp.full((1,), B_DSS, dtype=dtype)
+    )
+    
+    D0 = jnp.ones((1,J), dtype=dtype, device=device)/J
+
+    train['key']
+    T = iter
+    out_sim = sim_Tperiods(device, dtype, par, train, policy, T, 1, Bs0, D0, 0.00, key)
+
+    SSS = SimpleNamespace()
+    SSS.Y = out_sim['Y'][:,-1].item()
+    SSS.D = out_sim['DT'][0, :]
+
+    model.SSS = SSS
+
+    if print_: 
+        print(f'SSS: Y = {SSS.Y:.4f}, {(SSS.Y-1)/1:.2%} % deviation from DSS')
+
+#######
+# IRF #
+#######
+
+def compute_IRF(model, shock_size=None, T=50, return_IRF=False):
+
+    device = model.device
+    dtype = model.dtype
+
+    par = model.par
+    train = model.train
+    policy = model.policy
+
+    if shock_size is None: shock_size = par['sigma_eps_B_tilde']
+
+    # compute SSS if not avaliable
+    if not hasattr(model, 'SSS'):
+        compute_SSS(model, print_=False)
+    
+    SSS = model.SSS
+
+    # unpack SSS
+    B_DSS = par['B_DSS']
+    D_SSS = SSS.D
+    Y_SSS = SSS.Y
+
+    # prepare initial states to have shape (1, N)
+    Bs0 = (
+        jnp.full((1,), B_DSS, dtype=dtype),
+        jnp.full((1,), B_DSS + shock_size, dtype=dtype)
+    )
+    
+    D0 = D_SSS[None, :]
+
+    # simulate with no shocks
+    key = train['key']
+    out_sim = sim_Tperiods(device, dtype, par, train, policy, T, 1, Bs0, D0, 0.00, key)
+
+    # unpack and compute dY
+    Y = out_sim['Y']
+    Y_IRF = (Y-Y_SSS)/Y_SSS
+    
+    IRF = SimpleNamespace()
+    IRF.Y = (Y-Y_SSS)/Y_SSS
+
+    model.IRF = IRF
+
+    if return_IRF:
+        return IRF.Y
+
+########
+# GIRF #
+########
+
+def ergodic_sim(model, T_ergodic, T, N, shock_size=None):
+
+    device = model.device
+    dtype = model.dtype
+
+    par = model.par
+    train = model.train
+    policy = model.policy
+
+    sigma_eps_B_tilde = par['sigma_eps_B_tilde']
+    if shock_size is None: shock_size = sigma_eps_B_tilde
+
+    DSS = model.DSS
+    D_DSS = DSS['D_a'].T.flatten()
+
+    # do ergodic burn-in
+    Bs0_pre = (
+        jnp.full((N,), par['B_DSS'], dtype=dtype),
+        jnp.full((N,), par['B_DSS'], dtype=dtype)
+    )
+    
+    D0_pre = jnp.repeat(D_DSS[None,:], N, axis=0)
+    key, key_ergodic = jax.random.split(train['key'])
+    sim_ergodic = sim_Tperiods(device, dtype, par, train, policy, T_ergodic, N, Bs0_pre, D0_pre, sigma_eps_B_tilde, key_ergodic)
+    (Bminus1, B0) = sim_ergodic['BsT']
+    D0 = sim_ergodic['DT']
+
+    # do simulation
+    key, key_shared = jax.random.split(key)
+    Bs0_base = (Bminus1, B0)
+    sim_base = sim_Tperiods(device, dtype, par, train, policy, T, N, Bs0_base, D0, sigma_eps_B_tilde, key_shared)
+    Y_base = sim_base['Y'] # (N, T)
+
+    return (D0, Bminus1, B0), Y_base, key_shared
+
+def compute_GIRF(model, shock_size=None, burn_in_T=100, T=50, N=1000, return_GIRF=False):
+
+    device = model.device
+    dtype = model.dtype
+
+    par = model.par
+    train = model.train
+    policy = model.policy
+
+    sigma_eps_B_tilde = par['sigma_eps_B_tilde']
+    if shock_size is None: shock_size = sigma_eps_B_tilde
+
+    # # compute SSS if not avaliable
+    # if not hasattr(model, 'SSS'):
+    #     compute_SSS(model, print_=False)
+    
+    # SSS = model.SSS
+
+    # # do ergodic burn-in
+    # Bs0_pre = (
+    #     jnp.full((N,), par['B_DSS'], dtype=dtype),
+    #     jnp.full((N,), par['B_DSS'], dtype=dtype)
+    # )
+    
+    # D0_pre = jnp.repeat(SSS.D[None,:], N, axis=0)
+
+    # key, key_ergodic = jax.random.split(key)
+    # sim_ergodic = sim_Tperiods(device, dtype, par, train, policy, burn_in_T, N, Bs0_pre, D0_pre, sigma_eps_B_tilde, key_ergodic)
+    # (Bminus1, B0) = sim_ergodic['BsT']
+    # D0 = sim_ergodic['DT']
+
+    (D0, Bminus1, B0), Y_base, key_shared = ergodic_sim(model, shock_size, burn_in_T, N)
+
+    # do reference sim: no shock in period 0
+    Bs0_ref = (Bminus1, Bminus1)
+    sim_ref = sim_Tperiods(device, dtype, par, train, policy, T, N, Bs0_ref, D0, sigma_eps_B_tilde, key_shared)
+    Y_ref = sim_ref['Y'] # (N, T)
+    Y_ref_mean = Y_ref.mean(axis=0)
+
+    # do shocked sequence
+    Bs0_shock = (Bminus1, Bminus1+shock_size)
+    sim_shock = sim_Tperiods(device, dtype, par, train, policy, T, N, Bs0_shock, D0, sigma_eps_B_tilde, key_shared)
+    Y_shock = sim_shock['Y'] # (N, T)
+    Y_shock_mean = Y_shock.mean(axis=0)
+
+    # unpack and compute dY
+    Y_GIRF = (Y_shock_mean-Y_ref_mean)/Y_ref_mean
+    
+    GIRF = SimpleNamespace()
+    GIRF.Y = Y_GIRF
+    GIRF.ergodic_base = Y_base
+
+    model.GIRF = GIRF
+
+    if return_GIRF:
+        return GIRF.Y
+
+############
+# PLOTTING #
+############
+
+def plot_IRF(model, shock_size=None, T=50, recompute=True, plot_linear=False):
+
+    if (not hasattr(model, 'IRF') or recompute):
+        compute_IRF(model, shock_size=shock_size, T=T)
+
+    IRF = model.IRF
+
+    f, ax = plt.subplots()
+
+    ax.plot(IRF.Y.flatten(), label='SRL')
+
+    if hasattr(model, 'SSJ'):
+        Y_lin = model.SSJ['trans_lin']['B_tilde']['Y'][:T]
+        Y_IRF_lin = shock_size*((Y_lin-1)/1)
+        if plot_linear: ax.plot(Y_IRF_lin, label='Linear', ls='-')
+
+        if shock_size in model.SSJ['trans_nonlin']['B_tilde'].keys():
+            Y_pf = model.SSJ['trans_nonlin']['B_tilde'][shock_size]['Y'][:T]
+            Y_IRF_pf = (Y_pf-1)/1
+            ax.plot(Y_IRF_pf, label='Nonlinear', ls='--')
+
+    ax.legend()
+
+def plot_all_IRFs(model, MA_IRFs, shock_sizes=[-0.01, -0.025, -0.05, -0.1, 0.01, 0.025, 0.05, 0.1],
+                  T=50, plot_linear=False, n_cols=3, recompute=False, save_path=None, fontsize=20):
+
+    plt.rcParams.update({'lines.linewidth': 3.5})
+
+    n_shocks = len(shock_sizes)
+    rows = n_shocks // n_cols
+
+    # allocate
+    if (not hasattr(model, 'IRFs') or recompute):
+        IRFs = {}
+        for shock_size in shock_sizes: IRFs[shock_size] = compute_IRF(model, shock_size=shock_size, T=T, return_IRF=True)
+        model.IRFs = IRFs
+    else:
+        IRFs = model.IRFs
+
+    f, ax = plt.subplots(rows, n_cols, figsize=(20,12))
+
+    for row in range(rows):
+        for col in range(n_cols):
+
+            i_shock = n_cols*row + col
+            shock_size = shock_sizes[i_shock]
+            
+            if i_shock == 0:
+                ax[row,col].plot(100*IRFs[shock_size].flatten(), label='SRL', )
+            else:
+                ax[row,col].plot(100*IRFs[shock_size].flatten())
+
+            if hasattr(model,'SSJ'):
+                
+                Y_lin = model.SSJ['trans_lin']['B_tilde']['Y'][:T]
+                Y_IRF_lin = shock_size*((Y_lin-1)/1)
+                
+                if plot_linear: 
+                    if i_shock == 0:
+                        ax[row,col].plot(100*Y_IRF_lin, label='Linear', ls='-')
+                    else:
+                        ax[row,col].plot(100*Y_IRF_lin, ls='-')
+
+                if shock_size in model.SSJ['trans_nonlin']['B_tilde'].keys():
+                    Y_pf = model.SSJ['trans_nonlin']['B_tilde'][shock_size]['Y'][:T]
+                    Y_IRF_pf = (Y_pf-1)/1
+                    if i_shock == 0:
+                        ax[row,col].plot(100*Y_IRF_pf, label='PF', ls='--')
+                    else:
+                        ax[row,col].plot(100*Y_IRF_pf, ls='--')
+                
+            if i_shock == 0:
+                ax[row,col].plot(100*MA_IRFs[shock_size].flatten()[:T], label='MA', ls=':')
+            
+            else:
+                ax[row,col].plot(100*MA_IRFs[shock_size].flatten()[:T], ls=':')
+            
+            ax[row,col].set_xlabel('t', fontsize=fontsize)
+            ax[row,col].set_ylabel('Y, % from DSS/SSS', fontsize=fontsize)
+            ax[row,col].set_title(rf'$\epsilon_0^B$ = {shock_size}', fontsize=fontsize)
+            ax[row,col].grid()
+
+    for ax_ in ax.flatten():
+        ax_.yaxis.set_major_formatter(ticker.FormatStrFormatter('%.1f'))
+        ax_.tick_params(axis='both', labelsize=fontsize)
+    
+    f.legend(loc='lower center', ncols=3, bbox_to_anchor=(0.5,-0.08), fontsize=fontsize)
+
+    f.tight_layout()
+
+    if save_path is not None:
+        f.savefig(save_path)
+
+def plot_all_GIRFs(model, MA_GIRFs, shock_sizes=[-0.01, -0.025, -0.05, -0.1, 0.01, 0.025, 0.05, 0.1],
+                   T=50, N=1000, burn_in_T=100, plot_linear=False, n_cols=3, recompute=False,
+                   save_path=None, fontsize=20):
+
+    plt.rcParams.update({'lines.linewidth': 3.5})
+
+    n_shocks = len(shock_sizes)
+    rows = n_shocks // n_cols
+
+    MA_GIRFs = MA_GIRFs['dGIRF_means']
+
+    # allocate
+    if (not hasattr(model, 'GIRFs') or recompute):
+        GIRFs = {}
+        for shock_size in shock_sizes: GIRFs[shock_size] = compute_GIRF(model, shock_size=shock_size, T=T, burn_in_T=burn_in_T, N=N, return_GIRF=True)
+        model.GIRFs = GIRFs
+    else:
+        GIRFs = model.GIRFs
+
+    f, ax = plt.subplots(rows, n_cols, figsize=(20,12))
+
+    for row in range(rows):
+        for col in range(n_cols):
+
+            i_shock = n_cols*row + col
+            shock_size = shock_sizes[i_shock]
+            
+            det_idx = ('_det', shock_size)
+            risk_idx = ('_risk', shock_size)
+
+            if i_shock == 0:
+                ax[row,col].plot(100*GIRFs[shock_size].flatten(), label='SRL', )
+                ax[row,col].plot(100*MA_GIRFs[det_idx]['Y'][:T], label='PF', ls='--')
+                ax[row,col].plot(100*MA_GIRFs[risk_idx]['Y'][:T], label='MA', ls=':')
+            
+            else:
+                ax[row,col].plot(100*GIRFs[shock_size].flatten())
+                ax[row,col].plot(100*MA_GIRFs[det_idx]['Y'][:T], ls='--')
+                ax[row,col].plot(100*MA_GIRFs[risk_idx]['Y'][:T], ls=':')
+
+            ax[row,col].set_xlabel('t', fontsize=fontsize)
+            ax[row,col].set_ylabel('Y, % from DSS/SSS', fontsize=fontsize)
+            ax[row,col].set_title(rf'$\epsilon_0^B$ = {shock_size}', fontsize=fontsize)
+            ax[row,col].grid()
+
+    for ax_ in ax.flatten():
+        ax_.yaxis.set_major_formatter(ticker.FormatStrFormatter('%.1f'))
+        ax_.tick_params(axis='both', labelsize=fontsize)
+    
+    f.legend(loc='lower center', ncols=3, bbox_to_anchor=(0.5,-0.08), fontsize=fontsize)
+
+    f.tight_layout()
+
+    if save_path is not None:
+        f.savefig(save_path)

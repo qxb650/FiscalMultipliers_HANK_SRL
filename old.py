@@ -1,0 +1,367 @@
+# def do_market_clearing(par, train, cshares, S):
+
+#     N_z = par['N_z']
+#     N_Y = par['N_Y']
+#     J = par['J']
+#     m_grid = par['m_grid']
+#     Y_grid = par['Y_grid']
+#     eps = 1e-6
+
+#     # unpack state and cshares from policy
+#     Bt_lag_indx, Bt_indx, Dt = S
+#     Bt = par['B_grid'][Bt_indx]
+    
+#     # stop gradient to Y-policy given B and B_lag
+#     cshares_Y = jax.lax.stop_gradient(cshares[:,:,:,Bt_lag_indx,Bt_indx]).reshape(J,N_Y).T # (N_Y,J)
+    
+#     # unpack cash-on-hand for each Y given B and B_lag
+#     m_Y = m_grid[:,:,:,Bt_lag_indx,Bt_indx].reshape(J,N_Y).T # (N_Y,J)
+
+#     # compute policies for ach Y given B and B_lag
+#     c_Y = jnp.clip(cshares_Y*m_Y, eps, m_Y - eps) # (N_Y,J)
+#     a_Y = m_Y - c_Y # (N_Y,J)
+
+#     # compute agg demand curve
+#     demand_Y = jnp.sum(a_Y*Dt, axis=-1) # (N_Y)
+
+#     # find clearing point
+#     Yi_lo, Yi_hi, Yw_lo, Yw_hi = find_clearing_point(Bt, demand_Y)
+#     Y = Yw_lo*Y_grid[Yi_lo] + Yw_hi*Y_grid[Yi_hi]
+
+#     # find indices used for policy interpolation over Y
+#     c_interp = interp_two_point_nonuniform(Y, Y_grid)
+
+#     return Y, c_interp
+
+# function for each period that builds A, computes U, does market clearing, and samples a next state
+# def build_AUS(device, par, train, policy, S, key):
+
+#     N_z = par['N_z']
+#     N_Y = par['N_Y']
+#     J = par['J']
+#     Pi_z = par['Pi_z']
+
+#     eps = 1e-6
+
+#     # grids
+#     a_grid = par['a_grid']
+#     z_grid = par['z_grid']
+    
+#     # agg
+#     r_DSS = par['r_DSS']
+
+#     # unpack state and cshares from policy
+#     Bt_lag_indx, Bt_indx, Dt = S
+#     Bt = par['B_grid'][Bt_indx]
+#     Bt_lag = par['B_grid'][Bt_lag_indx]
+#     cshares = from_diff_to_cshare(par, train, policy)
+
+#     # market clearing step
+#     Y, c_interp = do_market_clearing(par, train, cshares, S)
+
+#     Z = compute_Z(par, Y, Bt_lag, Bt)
+
+#     def build_row(idx):
+        
+#         # a-index changes slowest -> find by floor division with number of z-gridpoints
+#         a_idx = idx // N_z
+
+#         # # z-index changes fastest -> find as remainder from divison
+#         z_idx = idx % N_z
+
+#         # compute policy by interpolating over Y-dimension
+#         c_Yi_lo, c_Yi_hi, c_Yw_lo, c_Yw_hi = c_interp
+#         c_indx_lo = (a_idx,z_idx,c_Yi_lo,Bt_lag_indx,Bt_indx)
+#         c_indx_hi = (a_idx,z_idx,c_Yi_hi,Bt_lag_indx,Bt_indx)
+#         cshare = c_Yw_lo*cshares[c_indx_lo] + c_Yw_hi*cshares[c_indx_hi]
+
+#         # cash-on-hand
+#         m = (1+r_DSS)*a_grid[a_idx] + z_grid[z_idx]*Z
+
+#         # compute consumption
+#         c = jnp.clip(cshare*m, eps, m - eps)
+
+#         # compute utility
+#         u = utility(c)
+
+#         # compute next-period assets
+#         a_next = m - c
+
+#         # get interpolation values and weights
+#         ai_lo, ai_hi, aw_lo, aw_hi = interp_two_point_nonuniform(a_next, a_grid)
+
+#         # possible destinations in common grid
+#         dest_lo = ai_lo*N_z + jnp.arange(N_z, device=device, dtype=jnp.int32)
+#         dest_hi = ai_hi*N_z + jnp.arange(N_z, device=device, dtype=jnp.int32)
+#         cols = jnp.concatenate([dest_lo, dest_hi])
+
+#         # point of departure in common grid
+#         rows = jnp.full((2 * N_z,), idx, device=device, dtype=jnp.int32)
+
+#         # probability mass assigned to each row, col
+#         vals = jnp.concatenate([aw_lo * Pi_z[z_idx], aw_hi * Pi_z[z_idx]])
+
+#         return (rows, cols, vals), u #row, u
+    
+#     # map over grid-dimension
+#     A, U = jax.vmap(build_row)(jnp.arange(J, device=device, dtype=jnp.int32))
+
+#     # next period state
+#     Btplus_lag_indx = Bt_indx
+#     key, subkey = jax.random.split(key)
+#     Btplus_indx = jax.random.choice(subkey, par['N_B'], p=par['Pi_B'][Bt_indx])
+#     Dtplus_graded = apply_A_T(A, Dt) # gradient is in A -> now in D
+#     Dtplus = jax.lax.stop_gradient(Dtplus_graded/jnp.sum(Dtplus_graded,keepdims=True))
+#     S = (Btplus_lag_indx, Btplus_indx, Dtplus)
+
+#     return A, U, S, Y
+
+# ######################
+# # PERIOD T FUNCTIONS #
+# ######################
+
+# def do_market_clearing(par, train, cshares_Binterps, Bst, Dt):
+
+#     N_z = par['N_z']
+#     N_Y = par['N_Y']
+#     J = par['J']
+#     m_grid = par['m_grid']
+#     a_grid = par['a_grid']
+#     z_grid = par['z_grid']
+#     Y_grid = par['Y_grid']
+#     r_DSS = par['r_DSS']
+
+#     eps = 1e-6
+
+#     # unpack state and cshares from policy
+#     Bt_lag, Bt = Bst
+    
+#     # stop gradient to Y-policy given B and B_lag
+#     cshares_Y = jax.lax.stop_gradient(cshares_Binterps).reshape(J,N_Y).T # (N_Y,J)
+    
+#     # unpack cash-on-hand for each Y given B and B_lag
+#     Z_Y = compute_Z(par, Y_grid, Bt_lag, Bt) # (N_Y,)
+#     m_Y = (1+r_DSS)*a_grid[:,None,None] + z_grid[None,:,None]*Z_Y[None,None,:] # (Na,Nz,NY)
+#     m_Y = m_Y.reshape(J,N_Y).T # (N_Y,J)
+
+#     # compute policies for each Y given B and B_lag
+#     c_Y = jnp.clip(cshares_Y*m_Y, eps, m_Y - eps) # (N_Y,J)
+#     a_Y = m_Y - c_Y # (N_Y,J)
+
+#     # compute agg demand curve
+#     demand_Y = jnp.sum(a_Y*Dt, axis=-1) # (N_Y)
+
+#     # find clearing point
+#     Yi_lo, Yi_hi, Yw_lo, Yw_hi = find_clearing_point(Bt, demand_Y)
+#     Y = Yw_lo*Y_grid[Yi_lo] + Yw_hi*Y_grid[Yi_hi]
+
+#     # find indices used for policy interpolation over Y
+#     c_interp = interp_two_point_nonuniform(Y, Y_grid)
+
+#     return Y, c_interp
+
+# def build_AUB(device, dtype, par, train, policy, Bst, Dt, sigma_eps_B_tilde, key):
+
+#     N_z = par['N_z']
+#     N_Y = par['N_Y']
+#     J = par['J']
+#     Pi_z = par['Pi_z']
+
+#     eps = 1e-6
+
+#     # grids
+#     a_grid = par['a_grid']
+#     z_grid = par['z_grid']
+#     B_grid = par['B_grid']
+#     B_DSS = par['B_DSS']
+    
+#     # agg
+#     r_DSS = par['r_DSS']
+
+#     # unpack state and cshares from policy
+#     Bt_lag, Bt = Bst
+#     cshares = from_diff_to_cshare(par, train, policy) # (Na,Nz,NY,NB,NB)
+
+#     # interpolate over (B_lag, B) dimensions
+#     B_indx_lo, B_indx_hi, B_w_lo, B_w_hi = interp_two_point_nonuniform(Bt, B_grid)
+#     Blag_indx_lo, Blag_indx_hi, Blag_w_lo, Blag_w_hi = interp_two_point_nonuniform(Bt_lag, B_grid)
+#     cshares_Binterps = (Blag_w_lo*B_w_lo*cshares[..., Blag_indx_lo, B_indx_lo]
+#                         + Blag_w_lo*B_w_hi*cshares[..., Blag_indx_lo, B_indx_hi]
+#                         + Blag_w_hi*B_w_lo*cshares[..., Blag_indx_hi, B_indx_lo]
+#                         + Blag_w_hi*B_w_hi*cshares[..., Blag_indx_hi, B_indx_hi])
+
+#     # market clearing step
+#     Y, c_interp = do_market_clearing(par, train, cshares_Binterps, Bst, Dt)
+
+#     Z = compute_Z(par, Y, Bt_lag, Bt)
+
+#     def build_row(idx):
+        
+#         # a-index changes slowest -> find by floor division with number of z-gridpoints
+#         a_idx = idx // N_z
+
+#         # # z-index changes fastest -> find as remainder from divison
+#         z_idx = idx % N_z
+
+#         # compute policy by interpolating over Y-dimension
+#         c_Yi_lo, c_Yi_hi, c_Yw_lo, c_Yw_hi = c_interp
+#         c_indx_lo = (a_idx,z_idx,c_Yi_lo)
+#         c_indx_hi = (a_idx,z_idx,c_Yi_hi)
+#         cshare = c_Yw_lo*cshares_Binterps[c_indx_lo] + c_Yw_hi*cshares_Binterps[c_indx_hi]
+
+#         # cash-on-hand
+#         m = (1+r_DSS)*a_grid[a_idx] + z_grid[z_idx]*Z
+
+#         # compute consumption
+#         c = jnp.clip(cshare*m, eps, m - eps)
+
+#         # compute utility
+#         u = utility(c)
+
+#         # compute next-period assets
+#         a_next = m - c
+
+#         # get interpolation values and weights
+#         ai_lo, ai_hi, aw_lo, aw_hi = interp_two_point_nonuniform(a_next, a_grid)
+
+#         # possible destinations in common grid
+#         dest_lo = ai_lo*N_z + jnp.arange(N_z, device=device, dtype=jnp.int32)
+#         dest_hi = ai_hi*N_z + jnp.arange(N_z, device=device, dtype=jnp.int32)
+#         cols = jnp.concatenate([dest_lo, dest_hi])
+
+#         # point of departure in common grid
+#         rows = jnp.full((2 * N_z,), idx, device=device, dtype=jnp.int32)
+
+#         # probability mass assigned to each row, col
+#         vals = jnp.concatenate([aw_lo * Pi_z[z_idx], aw_hi * Pi_z[z_idx]])
+
+#         return (rows, cols, vals), u #row, u
+    
+#     # map over grid-dimension
+#     A, U = jax.vmap(build_row)(jnp.arange(J, device=device, dtype=jnp.int32))
+
+#     # next period state
+#     Btplus_lag = Bt
+#     Btplus = next_period_B(device, dtype, par, Btplus_lag, sigma_eps_B_tilde, key)
+    
+#     Bs = (Btplus_lag, Btplus)
+
+#     return A, U, Bs, Y
+
+   # def sim_1path(key, D0, Bs0):
+
+   #    def body(carry, t):
+         
+   #       # unpack weighting distribution, last period states and key
+   #       dt, Bst, Dt, key = carry
+
+   #       # add utility for the period
+   #       key_next, subkey = jax.random.split(key)
+   #       At, Ut, Bstplus, Yt = build_AUB(device, dtype, par, train, policy, Bst, Dt, subkey, graded=True)
+
+   #       Ut_w = scale*(beta**t)*jnp.sum(dt*Ut)
+
+   #       # update d
+   #       dtplus = apply_A_T(At, dt)
+
+   #       # update D
+   #       Dtplus_graded = apply_A_T(At, Dt) # gradient is in A -> now in D
+   #       Dtplus_graded_normed = Dtplus_graded/jnp.sum(Dtplus_graded,keepdims=True)
+   #       Dtplus = jax.lax.stop_gradient(Dtplus_graded_normed)
+
+   #       return (dtplus, Bstplus, Dtplus, key_next), (Ut_w, Yt)
+
+   #    # initialize weighting distribution uniform
+   #    d0 = jnp.ones((J,), device=device, dtype=dtype)/J
+
+   #    # initialize Bs from ergodic
+   #    # key, subkey = jax.random.split(key)
+   #    #Bs0 = draw_Bs(device, dtype, par, subkey)
+
+   #    # scan over all periods
+   #    key, subkey = jax.random.split(key)
+   #    (_, _, DT, _), (alltU, alltY) = jax.lax.scan(body, (d0, Bs0, D0, subkey), jnp.arange(T))
+   #    return alltU.sum(), DT, alltY
+
+   # # add penalty to U for non-monotonicity in asset dimension of policy
+   # penalty = penalize(par, train, policy)
+   
+   # # vmap over keys and D0 dimension simultaneously
+   # keys = jax.random.split(key, N) # (N,)
+   # alltallworldsU, allworldsDT, alltallworldsY = jax.vmap(sim_1path, in_axes=(0,0,0))(keys, D0, Bs0) # (N,)
+
+   # obj = -(alltallworldsU.mean()+penalty)
+
+   # return obj, (allworldsDT, alltallworldsY)
+
+# # function that spans over the time-dimension
+# def sim_Tperiods(device, dtype, par, train, policy, Bs0, D0, T, key):
+
+#    J = par['J']
+#    N = train['N']
+
+#    def sim_1path(key, Bs0, D0):
+
+#       def body(carry, t):
+         
+#          # unpack weighting distribution, last period states and key
+#          Bst, Dt, key = carry
+
+#          # add utility for the period
+#          key_next, subkey = jax.random.split(key)
+#          At, _, Bstplus, Yt = build_AUB(device, dtype, par, train, policy, Bst, Dt, subkey, graded=False)
+
+#          # update D
+#          Dtplus_graded = apply_A_T(At, Dt) # gradient is in A -> now in D
+#          Dtplus = Dtplus_graded/jnp.sum(Dtplus_graded,keepdims=True)
+
+#          return (Bstplus, Dtplus, key_next), (Yt)
+
+#       # scan over all periods
+#       key, subkey = jax.random.split(key)
+#       (BsT, DT, _), (alltY) = jax.lax.scan(body, (Bs0, D0, subkey), jnp.arange(T))
+#       return BsT, DT, alltY
+
+#    # vmap over keys and D0 dimension simultaneously
+#    keys = jax.random.split(key, N) # (N,)
+#    allworldsBsT, allworldsDT, _ = jax.vmap(sim_1path, in_axes=(0,0,0))(keys, Bs0, D0) # (N,)
+
+#    return allworldsBsT, allworldsDT
+
+
+#         par['Pi_B'] = jnp.asarray(Pi_B, dtype=dtype, device=device)
+#        par['B_ergodic'] = jnp.asarray(B_ergodic, dtype=dtype, device=device)
+# par['B_DSS_indx'] = int(par['N_B'] // 2)
+
+#        par['Pi_z'] = jnp.asarray(Pi_z, dtype=dtype, device=device)
+#       par['z_ergodic'] = jnp.asarray(z_ergodic, dtype=dtype, device=device)
+
+# sim_Tperiods(device, dtype, par, train, policy, T, N, Bs0, D0, sigma_eps_B_tilde, subkey)
+
+import jax.scipy
+from consav.markov import rouwenhorst, tauchen
+
+N_B = 15
+
+par = model.par
+
+loc = par['B_DSS']
+scale = par['sigma_eps_B_tilde']/jnp.sqrt(1-model.par['rho_B']**2)
+
+x_ = jnp.linspace(0.0001,0.9999,N_B)
+B_new = jax.scipy.stats.norm.ppf(x_, loc=loc, scale=scale)
+
+B_old, _ , _, _ , _ = rouwenhorst((1-par['rho_B'])*par['B_DSS'], par['rho_B'], model.train['sigma_eps_B_tilde_train'], n=N_B)
+B_old_t, _ , _, _ , _ = tauchen((1-par['rho_B'])*par['B_DSS'], par['rho_B'], par['sigma_eps_B_tilde'], n=N_B)
+
+plt.scatter(B_old_t, jnp.zeros_like(B_old_t)-3)
+plt.scatter(B_old, jnp.zeros_like(B_old)-2)
+plt.scatter(B_new, jnp.zeros_like(B_new)-1)
+
+plt.plot(jnp.linspace(0.05, 0.45, 100), jax.scipy.stats.norm.pdf(jnp.linspace(0.05, 0.45, 100), loc=model.par['B_DSS'], scale=0.035/jnp.sqrt(1-model.par['rho_B']**2)))
+
+plt.scatter(B_old_t, jnp.zeros_like(B_old_t)-3)
+plt.scatter(B_old, jnp.zeros_like(B_old)-2)
+plt.scatter(B_new, jnp.zeros_like(B_new)-1)
+
+plt.plot(jnp.linspace(0.05, 0.45, 100), jax.scipy.stats.norm.pdf(jnp.linspace(0.05, 0.45, 100), loc=model.par['B_DSS'], scale=0.03/jnp.sqrt(1-model.par['rho_B']**2)))
