@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pickle
 
 from srl_repo_funcs import generate_uniform_m0, from_diff_to_cshare, find_clearing_point, interp_two_point_nonuniform, outofbound_penalty, nondecreasing_penalty_a, apply_A_T
-from aux import utility, compute_Z, next_period_B, draw_Bs
+from _aux import utility, compute_Z, next_period_B, draw_Bs
 
 ######################
 # PERIOD T FUNCTIONS #

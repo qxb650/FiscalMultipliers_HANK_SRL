@@ -9,7 +9,7 @@ import pickle
 from scipy.stats import norm
 import matplotlib.ticker as ticker
 
-from aux import compute_Z, gen_initial_guess, discretize_assets
+from _aux import compute_Z, gen_initial_guess, discretize_assets
 from srl_repo_funcs import apply_A_T
 from sim import build_AUB, sim_Tperiods, draw_Bs
 

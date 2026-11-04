@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pickle
 from scipy.stats import norm
 
-from aux import compute_Z, gen_initial_guess, discretize_assets, gen_initial_guess_from_DSS
+from _aux import compute_Z, gen_initial_guess, discretize_assets, gen_initial_guess_from_DSS
 from srl_repo_funcs import apply_A_T
 from sim import build_AUB, sim_Tperiods
 

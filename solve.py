@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pickle
 
 from srl_repo_funcs import generate_uniform_m0
-from aux import penalize, policy_change, clip_policy, draw_Bs, print_func
+from _aux import penalize, policy_change, clip_policy, draw_Bs, print_func
 from sim import sim_Tperiods, sample_states, sample_states_warmup, sample_initial_states
 
 def neg_lifetime_U(device, dtype, par, train, policy, Bs0, D0, key):
