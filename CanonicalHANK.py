@@ -131,7 +131,7 @@ class CanonicalHANKClass:
         train['key'] = jax.random.key(42)
         train['print_iter'] = 50
         train['do_antithetic'] = True # works very well
-        train['do_DSS'] = False # works bad, especially for grids
+        train['do_DSS'] = True # works bad, especially for grids
         train['DeepFOC'] = False
 
         # pre-training
@@ -222,7 +222,7 @@ class CanonicalHANKClass:
 
         self.DSS = DSS
 
-    def load_SSJ(self, folder_path, file_name, print_=True):
+    def load_SSJ(self, folder_path, file_name, print_=False):
 
         train = self.train
 

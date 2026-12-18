@@ -284,12 +284,12 @@ def sample_states(device, dtype, par, train, DSS, policy, init_states_update, fi
             B_0 = B_T
             D_0 = D_T
 
-    # draw eps sequence for updating
+    # draw eps sequence for updating, never do_DSS here as this is computing an expectation
     if validate:
-        eps_seq_update = draw_eps_seq(dtype, key_update, N, T_update, sigma_eps_B_tilde_validate, do_antithetic, do_DSS)
+        eps_seq_update = draw_eps_seq(dtype, key_update, N, T_update, sigma_eps_B_tilde_validate, do_antithetic, False)
 
     else:
-        eps_seq_update = draw_eps_seq(dtype, key_update, N, T_update, sigma_eps_B_tilde, do_antithetic, do_DSS)
+        eps_seq_update = draw_eps_seq(dtype, key_update, N, T_update, sigma_eps_B_tilde, do_antithetic, False)
 
     # gather in a dict
     init_states_update_new = {
