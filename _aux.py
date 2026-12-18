@@ -4,11 +4,12 @@ import jax
 import jax.numpy as jnp
 import pickle
 
-from srl_repo_funcs import from_diff_to_cshare, outofbound_penalty, nondecreasing_penalty_a, generate_uniform_m0
+from srl_repo_funcs import outofbound_penalty, nondecreasing_penalty_a, generate_uniform_m0
+
 
 
 def utility(c):
-    return jnp.log(c)
+    return jnp.log(c+1e-6)
 
 def compute_Z(par, Y, Btilde_lag, Btilde):
 
@@ -32,7 +33,7 @@ def next_period_B(device, dtype, par, B_lag, sigma_eps_B_tilde, key):
    # draw eps_B
    _, eps_B_key = jax.random.split(key)
    eps_B = sigma_eps_B_tilde * jax.random.normal(eps_B_key)
-   
+
    # draw B from AR(1)
    B = (1 - rho_B) * B_DSS + rho_B * B_lag + eps_B
 
@@ -52,7 +53,7 @@ def draw_Bs(device, dtype, par, sigma_eps_B_tilde, key):
    # draw B from AR(1)
    B = next_period_B(device, dtype, par, B_lag, sigma_eps_B_tilde, B_key)
 
-   return (B_lag, B)
+   return B_lag, B
 
 def penalize(par, train, policy):
 
@@ -63,38 +64,31 @@ def penalize(par, train, policy):
 
 def policy_change(train, old_policy, new_policy):
 
-   if train['use_diffs']:
-      # compute 0.999 quantile of all absolute policy changes
-      change = jax.tree_util.tree_map(
-                        lambda old, new: jnp.quantile(jnp.abs(old - new), 0.999),
-                        old_policy, new_policy,
-                     )
-      
-      # return max across policy objects
-      max_change = max(c.item() for c in change.values())
+   changes = jax.tree_util.tree_map(
+                        lambda old, new: jnp.max(jnp.abs(old - new)),
+                        old_policy, new_policy)
 
-   else:
-      max_change = jnp.quantile(jnp.abs(old_policy - new_policy), 0.999)
+   max_change = max(c.item() for c in changes.values())
+    
+
+   # if (train['use_diffs'] or train['use_m_monotonicity']):
+   #    # compute 0.999 quantile of all absolute policy changes
+   #    change = jax.tree_util.tree_map(
+   #                      lambda old, new: jnp.quantile(jnp.abs(old - new), 0.999),
+   #                      old_policy, new_policy,
+   #                   )
+      
+   #    # return max across policy objects
+   #    max_change = max(c.item() for c in change.values())
+
+   # else:
+   #    max_change = jnp.quantile(jnp.abs(old_policy - new_policy), 0.999)
 
    return max_change
 
 def gen_initial_guess(par, train):
 
    return train['policy_guess']*jnp.ones_like(par['m_grid'])
-
-def gen_initial_guess_from_DSS(par, train, DSS):
-
-   z_policies = []
-   for i_z in range(par['N_z']):
-      m_z = par['m_grid'][:,i_z]
-      c_z = jnp.interp(m_z, DSS['m_endo'][i_z], DSS['c_endo'][i_z])
-      c_z = c_z[:, None, :, :, :]
-      z_policies.append(c_z)
-
-   c = jnp.concatenate(z_policies, axis=1)
-   c_shares = jnp.clip(c / par['m_grid'], train['policy_min'], train['policy_max'])
-
-   return c_shares
 
 def discretize_assets(amin,amax,n_a):
 
@@ -107,20 +101,16 @@ def discretize_assets(amin,amax,n_a):
    # c. double-exponentiate uniform grid and add amin to get grid from amin to amax
    return amin + np.exp(np.exp(u_grid) - 1) - 1
 
-def clip_policy(train, policy):
+def clip_policy_grid(train, policy):
 
-   use_diffs = train['use_diffs']
    policy_min = train['policy_min']
    policy_max = train['policy_max']
-   diff_min = train['diff_min']
-   diff_max = train['diff_max']
 
-   if use_diffs:
-      policy['first_col'] = jnp.clip(policy['first_col'], min=policy_min, max=policy_max)
-      policy['diff_col'] = jnp.clip(policy['diff_col'], min=diff_min, max=diff_max)
-
-   else:
+   if train['parametrize_m_z']: 
       policy = jnp.clip(policy, min=policy_min, max=policy_max)
+   
+   else:
+      policy['first_col'] = jnp.clip(policy['first_col'], min=policy_min, max=policy_max)
 
    return policy
 
@@ -138,3 +128,23 @@ def print_func(model, episode, train_info, max_change):
    model.sol.Y_mean = model.sol.Y_mean.at[episode].set(Y_mean)
    model.sol.U = model.sol.U.at[episode].set(-negU)
    model.sol.max_change = model.sol.max_change.at[episode].set(max_change)
+
+def apply_A(A, mt):
+    """Apply A to the distribution vector mt, using a sparse triplet (rows, cols, vals).
+
+    Computes m_{t+1}[row] = sum_{col} A[row, col] * m_t[col] via scatter-add.
+    """
+    rows, cols, vals = A
+    return jnp.zeros_like(mt).at[rows].add(vals * mt[cols])
+
+def inverse_marg_U(marg_U):
+    """Compute inverse marginal utility."""
+    return 1/marg_U
+
+def marg_U(C):
+    """Compute marginal utility."""
+    return 1/C
+
+def fischer_burmeister(x,y):
+   """Fischer-Burmeister function."""
+   return jnp.sqrt(x**2 + y**2) - x - y

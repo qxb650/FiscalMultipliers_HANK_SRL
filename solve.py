@@ -6,65 +6,12 @@ import matplotlib.pyplot as plt
 import optax
 from types import SimpleNamespace
 import pickle
+from flax import nnx
+from copy import deepcopy
 
-from srl_repo_funcs import generate_uniform_m0
-from _aux import penalize, policy_change, clip_policy, draw_Bs, print_func
-from sim import sim_Tperiods, sample_states, sample_states_warmup, sample_initial_states
-
-def neg_lifetime_U(device, dtype, par, train, policy, Bs0, D0, key):
-
-   T_update = train['T_update']
-   N = train['N']
-   sigma_eps_B_tilde = par['sigma_eps_B_tilde']
-
-   # simulate
-   out_sim = sim_Tperiods(device, dtype, par, train, policy, T_update, N, Bs0, D0, sigma_eps_B_tilde, key)
-
-   # unpack U
-   U_w = out_sim['U_w']
-   U_w_MC = U_w.mean()
-
-   # add penalty to U for non-monotonicity in asset dimension of policy
-   penalty = penalize(par, train, policy)
-
-   # construct objective
-   negU = -(U_w_MC + penalty)
-
-   # unpack final states
-   BsT = out_sim['BsT']
-   DT = out_sim['DT']
-   final_states = {
-      'BsT' : BsT,
-      'DT' : DT
-   }
-
-   # unpack info about simulation
-   Y_info = {
-      'Y_mean' : out_sim['Y'].mean(),
-      'Y_low_bound_share' : jnp.sum(jnp.isclose(out_sim['Y'], par['Y_min'])),
-      'Y_high_bound_share' : jnp.sum(jnp.isclose(out_sim['Y'], par['Y_max'])),
-      'Y_min' : jnp.min(out_sim['Y']),
-      'Y_max' : jnp.max(out_sim['Y'])
-   }
-
-   return negU, (Y_info, final_states)
-
-def grad_step(device, dtype, par, train, policy, opt, opt_state, Bs0, D0, key):
-
-   # 1. compute -U and grads
-   obj = lambda policy: neg_lifetime_U(device, dtype, par, train, policy, Bs0, D0, key)
-   (negU, aux), grad = jax.value_and_grad(obj, has_aux=True)(policy)
-   Y_info, final_states = aux
-   train_info = (negU, Y_info)
-
-   # 2. take step
-   update, opt_state = opt.update(grad, opt_state, policy)
-   policy = optax.apply_updates(policy, update)
-
-   # 3. ensure policy is within bounds
-   policy = clip_policy(train, policy)
-
-   return policy, opt_state, train_info, final_states
+from sim import sample_states, validate, print_save_validate
+from nn import grad_step_pre_training
+from loss import grad_step_sim, grad_step_foc
 
 def solve_SRL(model):
 
@@ -75,45 +22,89 @@ def solve_SRL(model):
    train = model.train
    sol = model.sol
    DSS = model.DSS
+   SSJ = model.SSJ
 
-   # 1. unpack policy and optimizer
-   policy = model.policy
-   opt = model.opt
-   opt_state = model.opt_state
-
-   # 2. unpack key and episodes
    key = train['key']
    episodes = train['episodes']
+   pre_training_episodes = train['pre_training_episodes']
    warm_up_episodes = train['warm_up_episodes']
+   print_iter = train['print_iter']
+   print_iter_pre = train['print_iter_pre']
 
-   # 3. allocate for training stats
-   grad_step_jitted = jax.jit(lambda policy, opt_state, Bs0, D0, subkey: grad_step(device, dtype, par, train, policy, opt, opt_state, Bs0, D0, subkey))
-   sample_states_warmup_jitted = jax.jit(lambda key: sample_states_warmup(device, dtype, par, train, DSS, key))
-   sample_states_jitted = jax.jit(lambda policy, final_states, episode, key: sample_states(device, dtype, par, train, policy, final_states, key))
+   # 1. unpack policy
+   policy = model.policy
 
-   final_states = sample_initial_states(device, dtype, par, train, DSS, key)
+   # 2. unpack optimizer objects depending on policy parametrization
+   if train['use_nn']:
+      opt_object = model.opt
+      opt_pre = model.opt_pre
+      opt_extra_object = None
 
-   # 5. train
+   else:
+      opt_object = model.opt_state
+      opt_extra_object = model.opt
+
+   # 3. jit gradient steps
+   jit = nnx.jit if train['use_nn'] else jax.jit
+
+   grad_step_pre_training_jitted = jit(lambda policy, opt_pre, key:
+                                          grad_step_pre_training(par, train, SSJ, DSS, policy, opt_pre, key))
+
+   if train['DeepFOC']:
+      grad_step_jitted = jit(lambda policy, opt_object, init_states_update, subkey:
+                              grad_step_foc(device, dtype, par, train, policy, opt_object, opt_extra_object, init_states_update, subkey))
+
+   else:
+      grad_step_jitted = jit(lambda policy, opt_object, init_states_update, subkey:
+                              grad_step_sim(device, dtype, par, train, policy, opt_object, opt_extra_object, init_states_update, subkey))
+   
+   # 4. jit state sampling functions
+   sample_states_warmup_jitted = jit(lambda key: sample_states(device, dtype, par, train, DSS, None, None, None, key, warmup=True))
+   sample_states_jitted = jit(lambda policy, init_states_update, final_states_update, key:
+                                 sample_states(device, dtype, par, train, DSS, policy, init_states_update, final_states_update, key))
+
+   # split key to validation data, initial states, and for training
+   key, key_validate, key_initial = jax.random.split(key, 3)
+
+   # 5. draw validation data and jit function to validate
+   validation_data = sample_states(device, dtype, par, train, DSS, None, None, None, key_validate, validate=True)
+   validate_jitted = jit(lambda policy, episode:
+                            validate(device, dtype, par, train, DSS, jax.lax.stop_gradient(policy), validation_data, episode, print_=True))
+   
+   # 6. draw initial training data
+   init_states_update = sample_states_warmup_jitted(key_initial)
+   final_states_update = None # will be overwritten
+
+   # 7. do pre-training
+   for pre_episode in range(pre_training_episodes):
+      loss_value_pre = grad_step_pre_training_jitted(policy, opt_pre, key)
+
+      if pre_episode % print_iter_pre == 0:
+         validate_save, _ = validate_jitted(policy, pre_episode)
+         print_save_validate(device, dtype, train, sol, validate_save, pre_episode, pre=True)
+
+   model.pre_policy = deepcopy(policy)
+
+   # 8. train
    for episode in range(episodes):
 
+      # a. split key
       key, sample_key, grad_key = jax.random.split(key, 3)
 
-      # sample step: get Bs0 and D0 for next simulation with agg risk
+      # b. sample step
       if episode < warm_up_episodes:
-         Bs0, D0 = sample_states_warmup_jitted(sample_key)
+         init_states_update = sample_states_warmup_jitted(sample_key)
 
       else:
-         Bs0, D0 = sample_states_jitted(policy, final_states, episode, sample_key)
+         init_states_update = sample_states_jitted(policy, init_states_update, final_states_update, sample_key)
 
-      # update step
-      new_policy, opt_state, train_info, final_states = grad_step_jitted(policy, opt_state, Bs0, D0, grad_key)
-      max_change = policy_change(train, policy, new_policy)
+      # c. update step
+      policy, opt_object, final_states_update = grad_step_jitted(policy, opt_object, init_states_update, grad_key)
 
-      # print
-      print_func(model, episode, train_info, max_change)
+      # d. validation step
+      if episode % print_iter == 0:
+         validate_save, validate_sim = validate_jitted(policy, episode)
+         print_save_validate(device, dtype, train, sol, validate_save, episode)
+         model.validation = validate_sim
 
-      policy = new_policy
-      model.policy = new_policy
-      model.D0 = D0
-      model.Bs0 = Bs0
-      model.opt_state = opt_state
+      model.policy = policy

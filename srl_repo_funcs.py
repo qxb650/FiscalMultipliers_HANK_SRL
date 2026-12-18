@@ -97,27 +97,3 @@ def apply_A_T(A, mt):
     rows, cols, vals = A
     return jnp.zeros_like(mt).at[cols].add(vals * mt[rows])
 
-# def from_diff_to_cshare(par, train, policy):
-    
-#     steps = jnp.concatenate([policy['first_col'][:,:,None,:,:],
-#                              policy['diff_col'] / train['diff_scale'] ], axis=2)
-#     return jnp.clip(jnp.cumsum(steps, axis=2), train['policy_min'], train['policy_max'])
-
-def from_diff_to_cshare(par, train, policy):
-
-    if train['use_diffs']:
-
-        # compute Y-steps
-        steps = jnp.concatenate([policy['first_col'][:,:,None,:,:],
-                                policy['diff_col'] / train['diff_scale'] ], axis=2)
-
-        # cumsum over Y-steps
-        cshares = jnp.cumsum(steps, axis=2), train['policy_min'], train['policy_max']
-
-    else:
-        cshares = policy
-
-    # clip
-    cshares = jnp.clip(cshares, train['policy_min'], train['policy_max'])
-
-    return cshares

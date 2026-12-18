@@ -1,16 +1,20 @@
 import jax
 import numpy as np
 import jax.numpy as jnp
-from consav.markov import rouwenhorst, log_rouwenhorst, tauchen
 import matplotlib.pyplot as plt
 import optax
 from types import SimpleNamespace
 import pickle
 from scipy.stats import norm
+from flax import nnx
 
-from _aux import compute_Z, gen_initial_guess, discretize_assets, gen_initial_guess_from_DSS
+from consav.markov import rouwenhorst, log_rouwenhorst, tauchen
+from consav.quadrature import normal_gauss_hermite
+
+from _aux import compute_Z, discretize_assets
 from srl_repo_funcs import apply_A_T
-from sim import build_AUB, sim_Tperiods
+from nn import setup_nn
+from grids import setup_grids
 
 
 class CanonicalHANKClass:
@@ -24,16 +28,20 @@ class CanonicalHANKClass:
 
         self.par = self.setup_par()
         self.train = self.setup_train()
-        self.sol = self.setup_sol()
 
         # overwrite with user defined par, train
-        for dict_ in [par, train]:
-            if dict_ is not None:
-                for k,v in dict_.items():
-                    self.dict_[k] = v
+        for name, user_dict in [('par', par), ('train', train)]:
+            if user_dict is not None:
+                getattr(self, name).update(user_dict)
 
-        self.setup_policy()
-        self.setup_opt_state()
+        self.sol = self.setup_sol()
+
+        # setup policy
+        if self.train['use_nn']:
+            setup_nn(self)
+        
+        else:
+            setup_grids(self)
 
 
     def setup_par(self):
@@ -46,6 +54,7 @@ class CanonicalHANKClass:
         # debt process
         par['B_DSS'] = 0.25
         par['B_min'] = 0.05
+        par['B_max'] = 0.5
         par['rho_B'] = 0.80
         par['sigma_eps_B_tilde'] = 0.02
 
@@ -53,13 +62,14 @@ class CanonicalHANKClass:
 
         # debt grids
         par['N_B'] = 15 # should be uneven to contain B_DSS
-        B_grid, _, _, _, _ = rouwenhorst((1-par['rho_B'])*par['B_DSS'], par['rho_B'], 0.02 + 0*par['sigma_eps_B_tilde'], n=par['N_B']) #par['sigma_eps_B_tilde']
+        B_grid, _, _, _, _ = rouwenhorst((1-par['rho_B'])*par['B_DSS'], par['rho_B'], par['sigma_eps_B_tilde'], n=par['N_B'])
         par['B_grid'] = jnp.asarray(B_grid, dtype=dtype, device=device)
 
         # output / price grid
+        par['Y_DSS'] = 1.0
         par['N_Y'] = 15
-        par['Y_min'] = 0.75
-        par['Y_max'] = 1.15
+        par['Y_min'] = 0.6
+        par['Y_max'] = 1.25
         par['Y_grid'] = jnp.linspace(par['Y_min'], par['Y_max'], par['N_Y'], dtype=dtype, device=device)
 
         # other agg.
@@ -88,15 +98,18 @@ class CanonicalHANKClass:
         
         # total number of idiosyncratic grid points
         par['J'] = par['N_z'] * par['N_a']
-
-        # cash-on-hand grid, derived from other grids
-        Z = compute_Z( # (1,1,N_Y,N_B,N_B)
-            par,
-            par['Y_grid'][None,None,:,None,None],
-            par['B_grid'][None,None,None,:,None],
-            par['B_grid'][None,None,None,None,:]
+        
+        # parametrize in (m,z)-space
+        par['m_max_fac'] = 1.25
+        par['m_grid_exo'] = jnp.repeat(
+            jnp.array(discretize_assets(1e-8, par['a_max']*par['m_max_fac'], par['N_a']), dtype=dtype, device=device)[:,None],
+            par['N_z'], axis=1
         )
-        par['m_grid'] = (1+par['r_DSS'])*par['a_grid'][:,None,None,None,None] + Z*par['z_grid'][None,:,None,None,None] # (N_a,N_z,N_Y,N_B,N_B)
+        par['m_grid_diff_exo'] = jnp.diff(par['m_grid_exo'], axis=0)
+
+        # scaling of Y and B inputs
+        par['Y_scale'] = 0.5*(par['Y_grid'][-1] - par['Y_grid'][0])
+        par['B_scale'] = 0.5*(par['B_grid'][-1] - par['B_grid'][0])
 
         return par
     
@@ -107,39 +120,74 @@ class CanonicalHANKClass:
         train = {}
 
         # training
-        train['T_sample'] = 10
         train['T_update'] = 100
         train['episodes'] = 700
         train['warm_up_episodes'] = 50
-        train['N'] = 128*4
+        train['N'] = 4*128
+        train['N_validate'] = 8*128
+        train['sigma_eps_B_tilde_train'] = 0.03
+        train['sigma_eps_B_tilde_validate'] = 0.025
+        train['key'] = jax.random.key(42)
+        train['print_iter'] = 50
+        train['do_antithetic'] = True
+        train['do_DSS'] = False
+        train['DeepFOC'] = False
 
-        train['lr'] = 0.01
-        train['lr_decay'] = 0.01 # thereby lr ends on 0.0001 in the last episode
-        train['grad_clip'] = 10
-
-        train['sigma_eps_B_tilde_train'] = 0.025 #25
-        #train['B_std'] = train['sigma_eps_B_tilde_train']/(jnp.sqrt(1-par['rho_B']**2))
+        # pre-training
+        train['pre_training_episodes'] = 0 # 1000
+        train['print_iter_pre'] = 100
+        train['T_pretraining'] = 10
+        train['simT_pretraining'] = 100
+        train['lr_pre'] = 1e-2
+        train['lr_pre_decay'] = 0.01
 
         # policy
-        train['policy_guess'] = 0.7
+        train['use_nn'] = False
         train['policy_min'] = 1e-4
         train['policy_max'] = 1.00
-        train['use_diffs'] = False
-        train['diff_scale'] = par['N_Y'] - 1
-        train['diff_min'] = -0.2*train['diff_scale']
-        train['diff_max'] = 0.2*train['diff_scale']
-        train['penalty_weight'] = 0.1
-        train['sample_update_seperate'] = False
-        train['sample_by_spliting'] = True # default in SRL repo
+        train['parametrize_m_z'] = True
+        train['price_lags'] = 0
+
+        # grids
+        train['lr_grids'] = 0.005
+        train['lr_start_decay_grids'] = 50
+        train['lr_decay_grids'] = 0.01
+        train['grad_clip_grids'] = 1
+
+        # nn
+        train['neurons'] = [100,100]
+        train['lr_nn'] = 5e-3
+        train['lr_start_decay_nn'] = 200
+        train['lr_decay_nn'] = 0.01
+        train['grad_clip_nn'] = 1
+        train['Y_min_nn'] = 0.3
+        train['Y_max_nn'] = 1.5
+
+        # DeepFOC
+        train['n_quad'] = 4
+        if par['sigma_eps_B_tilde'] == 0.00:
+            train['n_quad'] = 1
+            train['gh_x'] = jnp.array([0.0], dtype=self.dtype, device=self.device)
+            train['gh_w'] = jnp.array([1.0], dtype=self.dtype, device=self.device)
+        
+        else:
+            gh_x, gh_w = normal_gauss_hermite(par['sigma_eps_B_tilde'], train['n_quad'])
+            train['gh_x'] = jnp.asarray(gh_x, dtype=self.dtype, device=self.device)
+            train['gh_w'] = jnp.asarray(gh_w, dtype=self.dtype, device=self.device)
+
+        # sample step
+        train['sample_by_spliting'] = False
+        train['sample_update_seperate'] = True
         train['sample_by_carrying'] = False
-        train['start_from_DSS'] = True
 
+        if train['sample_update_seperate']:
+            train['T_sample'] = 10
+
+        # assert training specs
         assert int(train['sample_update_seperate']) + int(train['sample_by_spliting']) + int(train['sample_by_carrying']) < 2
-
-        # rng
-        train['key'] = jax.random.key(42)
-
-        #if train['start_from_DSS']: train['warm_up_episodes'] = 0
+        if train['do_antithetic']: assert train['N'] % 2 == 0
+        if not train['use_nn']: assert train['price_lags'] < 2
+        if train['sample_by_carrying']: assert ((par['sigma_eps_B_tilde'] == train['sigma_eps_B_tilde_train']) and (par['sigma_eps_B_tilde'] == train['sigma_eps_B_tilde_validate']))
 
         return train
 
@@ -149,55 +197,23 @@ class CanonicalHANKClass:
         dtype = self.dtype
 
         train = self.train
-        episodes = train['episodes']
+        n_entries = train['episodes'] // train['print_iter']
 
         sol = SimpleNamespace()
-        sol.Y_mean = jnp.zeros((episodes,), device=device, dtype=dtype) + jnp.nan
-        sol.U = jnp.zeros((episodes,), device=device, dtype=dtype) + jnp.nan
-        sol.max_change = jnp.zeros((episodes,), device=device, dtype=dtype) + jnp.nan
+        sol.Y_mean = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
+        sol.Y_low = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
+        sol.Y_high = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
+        sol.Y_SSS = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
+        sol.HtM_SSS = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
+        sol.U = jnp.zeros((n_entries,), device=device, dtype=dtype) + jnp.nan
 
         return sol
-
-    def setup_policy(self):
-    
-        device = self.device
-        dtype = self.dtype
-
-        par = self.par
-        train = self.train
-        DSS = self.DSS
-
-        # initialize all to save same fraction: all first_col are 0.5 and all diff_col are 0.0
-        if train['start_from_DSS']:
-            cshares = gen_initial_guess_from_DSS(par, train, DSS)
-
-        else:
-            cshares = gen_initial_guess(par, train)
-
-        if train['use_diffs']:
-            policy = {'first_col': cshares[:,:,0,:,:],
-            'diff_col': jnp.diff(cshares, axis=2)*train['diff_scale']}
-
-        else:
-            policy = cshares
-
-        self.policy = policy
-
-    def setup_opt_state(self):
-
-        train = self.train
-        policy = self.policy
-
-        self.lr_scheudler = optax.exponential_decay(train['lr'], train['episodes'], train['lr_decay'], train['warm_up_episodes'])
-
-        self.opt = optax.chain(optax.clip_by_global_norm(train['grad_clip']), optax.adam(self.lr_scheudler, b1=0.9, b2=0.999))
-
-        self.opt_state = self.opt.init(policy)
 
     def load_DSS(self, path):
 
         with open(path, 'rb') as f:
             DSS = pickle.load(f)
+        DSS['Y'] = 1.0
 
         self.DSS = DSS
 
@@ -208,26 +224,26 @@ class CanonicalHANKClass:
 
         self.SSJ = SSJ
 
-    def save(self, folder_path, file_name):
+    # def save(self, folder_path, file_name):
 
-        policy = self.policy
+    #     policy = self.policy
 
-        if type(policy) == dict:
-            for k,v in policy.items():
-                jnp.save(f'{folder_path}/{file_name}_{k}', v)
+    #     if type(policy) == dict:
+    #         for k,v in policy.items():
+    #             jnp.save(f'{folder_path}/{file_name}_{k}', v)
 
-        else:
-            jnp.save(f'{folder_path}/{file_name}', policy)
+    #     else:
+    #         jnp.save(f'{folder_path}/{file_name}', policy)
 
-    def load(self, folder_path, file_name):
+    # def load(self, folder_path, file_name):
 
-        train = self.train
+    #     train = self.train
         
-        if self.train['use_diffs']:
-            self.policy = {
-            'first_col' : jnp.load(f'{folder_path}/{file_name}_first_col.npy'),
-            'diff_col' : jnp.load(f'{folder_path}/{file_name}_diff_col.npy')
-                }
+    #     if (self.train['use_diffs'] or train['use_m_monotonicity']):
+    #         self.policy = {
+    #         'first_col' : jnp.load(f'{folder_path}/{file_name}_first_col.npy'),
+    #         'diff_col' : jnp.load(f'{folder_path}/{file_name}_diff_col.npy')
+    #             }
 
-        else:
-            self.policy = jnp.load(f'{folder_path}/{file_name}')
+    #     else:
+    #         self.policy = jnp.load(f'{folder_path}/{file_name}')
