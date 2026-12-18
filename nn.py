@@ -221,23 +221,23 @@ def grad_step_pre_training(par, train, SSJ, DSS, nn, opt_pre, key):
 # EVAL AND MARKET CLEARING #
 ############################
 
-def scale_states(par, s):
+def scale_states(train, s):
 
   if len(s) > 3:
     return jnp.concatenate([
         jnp.array([
-          (s[0] - 1.0) / par['Y_scale'],
-        (s[1] - par['B_DSS']) / par['B_scale'],
-        (s[2] - par['B_DSS']) / par['B_scale']
+          (s[0] - train['Y_scale_mu']) / train['Y_scale_sigma'],
+        (s[1] - train['B_scale_mu']) / train['B_scale_sigma'],
+        (s[2] - train['B_scale_mu']) / train['B_scale_sigma'],
         ]),
-        (s[3:] - 1.0) / par['Y_scale']
+        (s[3:] - train['Y_scale_mu']) / train['Y_scale_sigma'],
     ])
   
   else:
     return jnp.stack([
-            (s[0] - 1.0) / par['Y_scale'],
-            (s[1] - par['B_DSS']) / par['B_scale'],
-            (s[2] - par['B_DSS']) / par['B_scale'],
+            (s[0] - train['Y_scale_mu']) / train['Y_scale_sigma'],
+            (s[1] - train['B_scale_mu']) / train['B_scale_sigma'],
+            (s[2] - train['B_scale_mu']) / train['B_scale_sigma']
         ])
 
 def eval_nn(par, train, nn, Y, Blag, B, price_lags, return_exo=False):
@@ -248,7 +248,7 @@ def eval_nn(par, train, nn, Y, Blag, B, price_lags, return_exo=False):
   # stack states 
   in_nn = jnp.array([Y, Blag, B])
   in_nn = jnp.concatenate([in_nn, price_lags]) # (3 + price_lags, )
-  in_nn = scale_states(par, in_nn)
+  in_nn = scale_states(train, in_nn)
   
   if train['parametrize_m_z']:
     

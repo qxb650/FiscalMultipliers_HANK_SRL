@@ -15,6 +15,7 @@ from _aux import compute_Z, discretize_assets
 from srl_repo_funcs import apply_A_T
 from nn import setup_nn
 from grids import setup_grids
+from save_load import save_model, load_model
 
 
 class CanonicalHANKClass:
@@ -162,6 +163,10 @@ class CanonicalHANKClass:
         train['grad_clip_nn'] = 1
         train['Y_min_nn'] = 0.3
         train['Y_max_nn'] = 1.5
+        train['Y_scale_mu'] = 1.0
+        train['Y_scale_sigma'] = 0.07794 # expected standard deviation in Y
+        train['B_scale_mu'] = par['B_DSS']
+        train['B_scale_sigma'] = train['sigma_eps_B_tilde_train']/(jnp.sqrt(1-par['rho_B']))
 
         # DeepFOC
         train['n_quad'] = 4
@@ -217,33 +222,22 @@ class CanonicalHANKClass:
 
         self.DSS = DSS
 
-    def load_SSJ(self, folder_path, file_name):
+    def load_SSJ(self, folder_path, file_name, print_=True):
+
+        train = self.train
 
         with open(f'{folder_path}/{file_name}', 'rb') as f:
             SSJ = pickle.load(f)
 
+        sum_of_sq_Y_IRFs = ((SSJ['trans_lin']['B_tilde']['Y']-1)**2).sum()
+        scaleB = jnp.sqrt(sum_of_sq_Y_IRFs)
+
+        if print_: print(f'Recommended Y_scale is {scaleB:.3f}*{train['B_scale_sigma']:.5f} = {scaleB*train['B_scale_sigma']:.5f}')
+
         self.SSJ = SSJ
 
-    # def save(self, folder_path, file_name):
+    def save(self, folder_path, file_name, save_opt=True, save_sol=True):
+        return save_model(self, folder_path, file_name, save_opt=save_opt, save_sol=save_sol)
 
-    #     policy = self.policy
-
-    #     if type(policy) == dict:
-    #         for k,v in policy.items():
-    #             jnp.save(f'{folder_path}/{file_name}_{k}', v)
-
-    #     else:
-    #         jnp.save(f'{folder_path}/{file_name}', policy)
-
-    # def load(self, folder_path, file_name):
-
-    #     train = self.train
-        
-    #     if (self.train['use_diffs'] or train['use_m_monotonicity']):
-    #         self.policy = {
-    #         'first_col' : jnp.load(f'{folder_path}/{file_name}_first_col.npy'),
-    #         'diff_col' : jnp.load(f'{folder_path}/{file_name}_diff_col.npy')
-    #             }
-
-    #     else:
-    #         self.policy = jnp.load(f'{folder_path}/{file_name}')
+    def load(self, folder_path, file_name, load_opt=True, load_sol=True):
+        load_model(self, folder_path, file_name, load_opt=load_opt, load_sol=load_sol)
