@@ -129,8 +129,8 @@ class CanonicalHANKClass:
         train['sigma_eps_B_tilde_validate'] = 0.025
         train['key'] = jax.random.key(42)
         train['print_iter'] = 50
-        train['do_antithetic'] = True
-        train['do_DSS'] = False
+        train['do_antithetic'] = True # works very well
+        train['do_DSS'] = False # works bad, especially for grids
         train['DeepFOC'] = False
 
         # pre-training
